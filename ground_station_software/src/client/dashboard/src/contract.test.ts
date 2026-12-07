@@ -1,64 +1,95 @@
 import { describe, expect, it } from 'vitest'
-import { PACKET_FIELDS, parseMessage } from './contract'
+import { isReserved, PACKET_FIELDS, parseServerMessage } from './contract'
 
-function validEnvelope(): Record<string, unknown> {
+const reservedData = () => Object.fromEntries(PACKET_FIELDS.map((field, i) => [field, i + 0.5]))
+
+function telemetry(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     type: 'telemetry',
     seq: 7,
     t_ms: 700,
-    data: Object.fromEntries(PACKET_FIELDS.map((field, i) => [field, i + 0.5])),
+    slot: 'reserved',
+    peripheral_id: 0,
+    src_seq: 3,
+    data: reservedData(),
+    ...overrides,
   }
 }
 
 const encode = (value: unknown) => JSON.stringify(value)
 
-describe('parseMessage', () => {
-  it('accepts a valid message and strips unknown keys', () => {
-    const env = validEnvelope()
-    env.extra = 'ignored'
-    ;(env.data as Record<string, unknown>).unknown_field = 1
-
-    const msg = parseMessage(encode(env))
-
-    expect(msg).not.toBeNull()
+describe('parseServerMessage: telemetry', () => {
+  it('accepts a Reserved message and strips unknown keys', () => {
+    const msg = parseServerMessage(encode({ ...telemetry({ data: { ...reservedData(), extra: 1 } }), junk: true }))
     expect(msg).toEqual({
       type: 'telemetry',
       seq: 7,
       t_ms: 700,
-      data: Object.fromEntries(PACKET_FIELDS.map((field, i) => [field, i + 0.5])),
+      slot: 'reserved',
+      peripheral_id: 0,
+      src_seq: 3,
+      data: reservedData(),
+    })
+    expect(msg?.type === 'telemetry' && isReserved(msg)).toBe(true)
+  })
+
+  it('rejects a Reserved message missing a packet field', () => {
+    const data = reservedData()
+    delete data[PACKET_FIELDS[0]]
+    expect(parseServerMessage(encode(telemetry({ data })))).toBeNull()
+  })
+
+  it('accepts a User message with any numeric fields', () => {
+    const msg = parseServerMessage(encode(telemetry({ slot: 'user1', peripheral_id: 1, data: { '[field_1]': 1.5 } })))
+    expect(msg).toMatchObject({ type: 'telemetry', slot: 'user1', data: { '[field_1]': 1.5 } })
+  })
+
+  it('rejects a User message with a non-numeric value', () => {
+    expect(parseServerMessage(encode(telemetry({ slot: 'user2', data: { a: '1' } })))).toBeNull()
+  })
+
+  it('rejects an unknown slot', () => {
+    expect(parseServerMessage(encode(telemetry({ slot: 'user3' })))).toBeNull()
+  })
+
+  it('accepts a null src_seq and rejects a non-integer one', () => {
+    expect(parseServerMessage(encode(telemetry({ src_seq: null })))).toMatchObject({ src_seq: null })
+    expect(parseServerMessage(encode(telemetry({ src_seq: '3' })))).toBeNull()
+    expect(parseServerMessage(encode(telemetry({ src_seq: 1.5 })))).toBeNull()
+  })
+
+  it('rejects bad envelope fields', () => {
+    expect(parseServerMessage(encode(telemetry({ seq: '7' })))).toBeNull()
+    expect(parseServerMessage(encode(telemetry({ seq: -1 })))).toBeNull()
+    expect(parseServerMessage(encode(telemetry({ peripheral_id: undefined })))).toBeNull()
+    expect(parseServerMessage(encode(telemetry({ data: [] })))).toBeNull()
+  })
+})
+
+describe('parseServerMessage: config', () => {
+  it('accepts a config message and fills missing slots with {}', () => {
+    const msg = parseServerMessage(encode({ type: 'config', slots: { user1: { graph_1_type: 'bar' } } }))
+    expect(msg).toEqual({
+      type: 'config',
+      slots: { reserved: {}, user1: { graph_1_type: 'bar' }, user2: {} },
     })
   })
 
-  it('rejects a message missing a data field', () => {
-    const env = validEnvelope()
-    delete (env.data as Record<string, unknown>)[PACKET_FIELDS[0]]
-    expect(parseMessage(encode(env))).toBeNull()
+  it('rejects a config message without slots', () => {
+    expect(parseServerMessage(encode({ type: 'config' }))).toBeNull()
   })
+})
 
-  it('rejects a message missing an envelope field', () => {
-    const env = validEnvelope()
-    delete env.seq
-    expect(parseMessage(encode(env))).toBeNull()
-  })
-
-  it('rejects wrong types', () => {
-    const badData = validEnvelope()
-    ;(badData.data as Record<string, unknown>)[PACKET_FIELDS[0]] = '1.0'
-    expect(parseMessage(encode(badData))).toBeNull()
-
-    expect(parseMessage(encode({ ...validEnvelope(), seq: '7' }))).toBeNull()
-    expect(parseMessage(encode({ ...validEnvelope(), seq: 7.5 }))).toBeNull()
-    expect(parseMessage(encode({ ...validEnvelope(), type: 'status' }))).toBeNull()
-    expect(parseMessage(encode({ ...validEnvelope(), data: [] }))).toBeNull()
-  })
-
-  it('rejects non-JSON and non-object input without throwing', () => {
-    expect(parseMessage('not json')).toBeNull()
-    expect(parseMessage('{"type":')).toBeNull()
-    expect(parseMessage('42')).toBeNull()
-    expect(parseMessage('null')).toBeNull()
-    expect(parseMessage('[]')).toBeNull()
-    expect(parseMessage(new ArrayBuffer(4))).toBeNull()
-    expect(parseMessage(undefined)).toBeNull()
+describe('parseServerMessage: bad input', () => {
+  it('rejects unknown types, non-JSON and non-strings without throwing', () => {
+    expect(parseServerMessage(encode({ type: 'status' }))).toBeNull()
+    expect(parseServerMessage(encode({ type: 'command_ack', cmd_seq: 1, status: 'x', reason: '' }))).toBeNull()
+    expect(parseServerMessage('not json')).toBeNull()
+    expect(parseServerMessage('{"type":')).toBeNull()
+    expect(parseServerMessage('42')).toBeNull()
+    expect(parseServerMessage('null')).toBeNull()
+    expect(parseServerMessage('[]')).toBeNull()
+    expect(parseServerMessage(new ArrayBuffer(4))).toBeNull()
+    expect(parseServerMessage(undefined)).toBeNull()
   })
 })

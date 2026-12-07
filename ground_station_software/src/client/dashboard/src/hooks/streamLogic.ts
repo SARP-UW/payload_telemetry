@@ -1,6 +1,13 @@
 // Pure stream logic used by useWebSocket. No React, no DOM, no sockets, so it
 // can be unit tested directly.
 
+import { SLOTS, type Slot } from '../contract'
+
+/** Build a value for every slot. */
+export function bySlot<T>(make: (slot: Slot) => T): Record<Slot, T> {
+  return Object.fromEntries(SLOTS.map((slot) => [slot, make(slot)])) as Record<Slot, T>
+}
+
 // Exponential backoff for reconnect attempts: 1s, 2s, 4s, capped at 8s, with
 // jitter. The 8s cap is deliberately short so a reconnect can be watched
 // end-to-end during development; revisit for flight ops.
@@ -37,6 +44,24 @@ export function nextGapState(state: GapState, seq: number): GapState {
   return { lastSeq: seq, gaps }
 }
 
+export type SlotGaps = Record<Slot, GapState>
+
+export const INITIAL_SLOT_GAPS: SlotGaps = bySlot(() => INITIAL_GAP_STATE)
+
+/**
+ * Per-slot gap tracking on src_seq (drops before the server). Each slot has its
+ * own baseline; a null src_seq (source doesn't number its packets) changes nothing.
+ */
+export function nextSlotGaps(state: SlotGaps, slot: Slot, srcSeq: number | null): SlotGaps {
+  if (srcSeq === null) return state
+  return { ...state, [slot]: nextGapState(state[slot], srcSeq) }
+}
+
+/** Clear every slot's baseline (keeping counts), e.g. on reconnect. */
+export function resetSlotBaselines(state: SlotGaps): SlotGaps {
+  return bySlot((slot) => ({ lastSeq: null, gaps: state[slot].gaps }))
+}
+
 export interface ReadResult<T> {
   messages: readonly T[]
   cursor: number
@@ -55,6 +80,27 @@ export function readSince<T>(history: readonly T[], total: number, cursor: numbe
   const oldest = total - history.length
   const start = cursor > total ? oldest : Math.max(cursor, oldest)
   return { messages: history.slice(start - oldest), cursor: total }
+}
+
+/**
+ * How many of the oldest entries to drop from a history in t_ms order: those
+ * more than keepMs older than the newest, but only once at least `chunk` of
+ * them have built up (so the array front is spliced now and then, not on
+ * every message), and in any case enough to keep at most maxCount.
+ */
+export function trimCount(
+  history: readonly { t_ms: number }[],
+  keepMs: number,
+  maxCount: number,
+  chunk: number,
+): number {
+  const n = history.length
+  const overCap = Math.max(0, n - maxCount)
+  if (n === 0) return 0
+  const cutoff = history[n - 1].t_ms - keepMs
+  let stale = 0
+  while (stale < n && history[stale].t_ms < cutoff) stale++
+  return Math.max(stale >= chunk ? stale : 0, overCap)
 }
 
 /** Packet loss as a percentage: gaps / (received + gaps). 0 when nothing seen. */

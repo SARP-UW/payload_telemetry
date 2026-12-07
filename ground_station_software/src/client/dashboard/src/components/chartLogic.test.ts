@@ -1,15 +1,43 @@
 import { describe, expect, it } from 'vitest'
-import { PACKET_FIELDS, type PacketData, type TelemetryMessage } from '../contract'
-import { FLAT_PAD, GAP_BREAK_S, toXY, visibleYRange } from './chartLogic'
+import { PACKET_FIELDS, type PacketData, type ReservedTelemetry } from '../contract'
+import { FLAT_PAD, GAP_BREAK_S, isNoFixSample, toXY, trimTrace, visibleYRange } from './chartLogic'
+
+describe('trimTrace', () => {
+  it('drops points older than xMin, keeping x and y in step', () => {
+    const xs = [0, 1, 1.5, 2, 3]
+    const ys = [10, 11, null, 12, 13]
+    trimTrace(xs, ys, 1.5, 100)
+    expect(xs).toEqual([1.5, 2, 3])
+    expect(ys).toEqual([null, 12, 13])
+  })
+
+  it('caps the point count even when everything is recent', () => {
+    const xs = [0, 1, 2, 3]
+    const ys = [0, 1, 2, 3]
+    trimTrace(xs, ys, -Infinity, 2)
+    expect(xs).toEqual([2, 3])
+    expect(ys).toEqual([2, 3])
+  })
+
+  it('leaves a trace inside the window alone', () => {
+    const xs = [5, 6]
+    const ys = [1, 2]
+    trimTrace(xs, ys, 0, 10)
+    expect(xs).toEqual([5, 6])
+  })
+})
 
 const FIELD = PACKET_FIELDS[1]
 
-// Messages at the given t_ms values; the charted field's value is 10 * index.
-function batch(tMs: number[], seqStart = 0): TelemetryMessage[] {
+// Reserved messages at the given t_ms values; the charted field's value is 10 * index.
+function batch(tMs: number[], seqStart = 0): ReservedTelemetry[] {
   return tMs.map((t_ms, i) => ({
     type: 'telemetry',
     seq: seqStart + i,
     t_ms,
+    slot: 'reserved',
+    peripheral_id: 0,
+    src_seq: seqStart + i,
     data: Object.fromEntries(PACKET_FIELDS.map((f) => [f, f === FIELD ? i * 10 : 0])) as PacketData,
   }))
 }
@@ -90,5 +118,28 @@ describe('visibleYRange', () => {
     expect(visibleYRange([1, 2], [1, 2], 5, 10, 0.05)).toBeNull()
     expect(visibleYRange([6, 7], [null, null], 5, 10, 0.05)).toBeNull()
     expect(visibleYRange([], [], 0, 10, 0.05)).toBeNull()
+  })
+})
+
+describe('isNoFixSample', () => {
+  const msg = (slot: 'reserved' | 'user1', lat: number, lon: number) => ({
+    slot,
+    t_ms: 0,
+    data: { latitude: lat, longitude: lon, altitude: 0, velocity: 0 },
+  })
+
+  it('flags Reserved lat/lon/alt samples without a fix', () => {
+    expect(isNoFixSample(msg('reserved', 0, 0), 'altitude')).toBe(true)
+    expect(isNoFixSample(msg('reserved', 0, 0), 'latitude')).toBe(true)
+    expect(isNoFixSample(msg('reserved', 95, 0), 'altitude')).toBe(true)
+    expect(isNoFixSample({ slot: 'reserved', t_ms: 0, data: { latitude: 47.6, longitude: -122.3 } }, 'latitude')).toBe(
+      true,
+    )
+  })
+
+  it('keeps other fields, real fixes, and other slots', () => {
+    expect(isNoFixSample(msg('reserved', 0, 0), 'velocity')).toBe(false)
+    expect(isNoFixSample(msg('reserved', 32.99, -106.97), 'altitude')).toBe(false)
+    expect(isNoFixSample(msg('user1', 0, 0), 'altitude')).toBe(false)
   })
 })

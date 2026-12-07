@@ -4,10 +4,14 @@ import {
   BACKOFF_CAP_MS,
   backoffDelay,
   INITIAL_GAP_STATE,
+  INITIAL_SLOT_GAPS,
   lossPercent,
   messageRate,
   nextGapState,
+  nextSlotGaps,
   readSince,
+  resetSlotBaselines,
+  trimCount,
   wsUrl,
 } from './streamLogic'
 
@@ -82,6 +86,29 @@ describe('readSince', () => {
   })
 })
 
+describe('trimCount', () => {
+  const at = (...ts: number[]) => ts.map((t_ms) => ({ t_ms }))
+
+  it('drops nothing while everything is inside the window', () => {
+    expect(trimCount(at(0, 100, 200), 1000, 100, 1)).toBe(0)
+    expect(trimCount([], 1000, 100, 1)).toBe(0)
+  })
+
+  it('drops entries older than keepMs before the newest', () => {
+    // Newest 5000, keep 2000: cutoff 3000, so 0, 1000 and 2000 are stale; 3000 stays.
+    expect(trimCount(at(0, 1000, 2000, 3000, 5000), 2000, 100, 1)).toBe(3)
+  })
+
+  it('waits until a chunk of stale entries has built up', () => {
+    expect(trimCount(at(0, 1000, 2000, 3000, 5000), 2000, 100, 4)).toBe(0)
+    expect(trimCount(at(0, 1000, 2000, 3000, 5000), 2000, 100, 3)).toBe(3)
+  })
+
+  it('always keeps at most maxCount', () => {
+    expect(trimCount(at(0, 1, 2, 3, 4), 1000, 3, 100)).toBe(2)
+  })
+})
+
 describe('wsUrl', () => {
   it('uses ws for http and wss for https', () => {
     expect(wsUrl({ protocol: 'http:', host: 'localhost:5173' })).toBe('ws://localhost:5173/ws')
@@ -123,5 +150,35 @@ describe('messageRate', () => {
   it('treats the window start as exclusive', () => {
     // 8000 is exactly now - windowMs: excluded. 8001 is inside.
     expect(messageRate([8000, 8001], 10_000, 2000)).toBe(0.5)
+  })
+})
+describe('nextSlotGaps', () => {
+  it('tracks each slot independently', () => {
+    let state = INITIAL_SLOT_GAPS
+    for (const [slot, srcSeq] of [
+      ['reserved', 0],
+      ['user1', 0],
+      ['reserved', 1],
+      ['user1', 3],
+      ['reserved', 2],
+    ] as const) {
+      state = nextSlotGaps(state, slot, srcSeq)
+    }
+    expect(state.reserved).toEqual({ lastSeq: 2, gaps: 0 })
+    expect(state.user1).toEqual({ lastSeq: 3, gaps: 2 })
+    expect(state.user2).toEqual(INITIAL_GAP_STATE)
+  })
+
+  it('ignores a null src_seq', () => {
+    const state = nextSlotGaps(INITIAL_SLOT_GAPS, 'user2', 5)
+    expect(nextSlotGaps(state, 'user2', null)).toBe(state)
+  })
+
+  it('resets baselines but keeps counts', () => {
+    const state = nextSlotGaps(nextSlotGaps(INITIAL_SLOT_GAPS, 'user1', 0), 'user1', 4)
+    const reset = resetSlotBaselines(state)
+    expect(reset.user1).toEqual({ lastSeq: null, gaps: 3 })
+    // After a reset, a jump is a new baseline, not a gap.
+    expect(nextSlotGaps(reset, 'user1', 100).user1).toEqual({ lastSeq: 100, gaps: 3 })
   })
 })
